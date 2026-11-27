@@ -37,7 +37,7 @@ import (
 //     http.Request / *http.Request // the raw request
 //     def.Header                   // request/response header access
 //     multipart.Reader             // multipart (file upload) body
-//     *ws.WSCtx                    // upgrades the connection to WebSocket
+//     *ws.Conn / *ws.Upgrader      // upgrades the connection to WebSocket (see api.WS)
 //
 //   - Return values become the response:
 //

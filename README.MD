@@ -64,10 +64,12 @@ api.GET(func() interface{} {
 }, "/download")
 
 // WebSocket
-api.GET(func(w *ws.WSCtx) {
-    go w.Receive(func(mt int, p []byte) { log.Println(string(p)) })
-    w.WriteJSON(map[string]string{"message": "hello"})
-}, "/ws")
+api.WS(func(room string, c *ws.Conn) {
+    _ = c.SendJSON(map[string]string{"joined": room})
+    c.ReceiveMessage(func(msg ws.Message) error {
+        return c.SendText(room + ": " + msg.Text())
+    })
+}, "/ws/<room>")
 ```
 
 ## Server Configuration

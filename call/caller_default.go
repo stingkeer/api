@@ -116,7 +116,17 @@ func (c *callerDefault) doStructParam(params url.Values, pw *def.ParamWarp) refl
 }
 
 // Call request == call(def) => value
-func (c *callerDefault) Call(f *def.Entry, req *def.Request) interface{} {
+func (c *callerDefault) Call(f *def.Entry, req *def.Request) (ret interface{}) {
+	defer func() {
+		if r := recover(); r != nil {
+			if abort, ok := r.(def.CallAbort); ok {
+				ret = abort.Response
+				return
+			}
+			panic(r)
+		}
+	}()
+
 	v := reflect.ValueOf(f.Fn)
 	m := c.pool.FuncInfo(f.Fn)
 	if m == nil {
@@ -132,10 +142,16 @@ func (c *callerDefault) Call(f *def.Entry, req *def.Request) interface{} {
 	paramsV := make([]reflect.Value, len(m.Param))
 
 	bodyCount := 0
+	type deferredBind struct {
+		order   int
+		adapter def.Adapter
+		pw      *def.ParamWarp
+	}
+	var deferred []deferredBind
 
 	for _, p := range m.ParamList {
 		pName := p.Name
-		pw := &def.ParamWarp{Request: *req}
+		pw := &def.ParamWarp{Request: *req, MethodInfo: m}
 		pw.PTyp = v.Type().In(p.Order)
 		pw.PName = pName
 
@@ -157,6 +173,10 @@ func (c *callerDefault) Call(f *def.Entry, req *def.Request) interface{} {
 		if t, b := adapters[p.Typ]; b {
 			if param, exist := params[pName]; exist {
 				pw.PValue = param[0]
+			}
+			if da, ok := t.(def.DeferredAdapter); ok && da.Deferred() {
+				deferred = append(deferred, deferredBind{order: p.Order, adapter: t, pw: pw})
+				continue
 			}
 			paramsV[p.Order] = t.Mapper(pw)
 			continue
@@ -183,6 +203,12 @@ func (c *callerDefault) Call(f *def.Entry, req *def.Request) interface{} {
 		log.Warnf("[not support %s ] set default value", pw.PTyp)
 		// fmt.Println(pw.PTyp.Kind(), reflect.TypeOf((*def.IntReq)(nil)).Elem())
 		paramsV[p.Order] = utils.DefaultCallValue(pw.PTyp)
+	}
+
+	// Pass 2: run deferred adapters (e.g. WebSocket upgrade) only after all
+	// regular parameters have succeeded validation.
+	for _, d := range deferred {
+		paramsV[d.order] = d.adapter.Mapper(d.pw)
 	}
 
 	var vs []reflect.Value

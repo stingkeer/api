@@ -1,125 +1,193 @@
 # WebSocket
 
-The framework provides built-in WebSocket support with automatic protocol upgrade.
+The framework provides first-class declarative WebSocket support with automatic parameter binding, pre-upgrade middleware enforcement, configurable handshakes, lifecycle management, room broadcasting (`Hub`), and a generic typed event router (`Router`).
 
-## Basic Usage
+## Quick Start
 
-Use `ws.WSCtx` as a function parameter to automatically upgrade the connection:
+Register a WebSocket endpoint with `api.WS` and inject `*ws.Conn`:
 
 ```go
-import "go.aew.app/api.v1/kit/ws"
+import (
+    "go.aew.app/api.v1"
+    "go.aew.app/api.v1/kit/ws"
+)
 
-api.GET(func(w *ws.WSCtx) {
-    go w.Receive(func(messageType int, p []byte) {
-        log.Println("received:", string(p))
+api.WS(func(room string, c *ws.Conn) {
+    _ = c.SendJSON(map[string]string{"joined": room})
+
+    c.ReceiveMessage(func(msg ws.Message) error {
+        return c.SendText(room + ": " + msg.Text())
     })
-
-    w.WriteJSON(map[string]string{"message": "hello"})
-}, "/ws")
+}, "/ws/<room>")
 ```
 
 Connect from JavaScript:
 
 ```javascript
-const ws = new WebSocket("ws://localhost:8080/ws");
-ws.onmessage = (event) => console.log(event.data);
-ws.send("hello");
+const sock = new WebSocket("ws://localhost:8080/ws/lobby");
+sock.onmessage = (event) => console.log(event.data);
+sock.send("hello");
 ```
 
-## WSCtx API
+> Plain HTTP requests to a WebSocket route automatically receive `426 Upgrade Required` (with `Upgrade: websocket`) without invoking the handler. The legacy `api.GET(func(w *ws.WSCtx), "/ws")` style remains fully supported (`ws.WSCtx` is an alias for `ws.Conn`).
+
+---
+
+## Route & Global Configuration
+
+Configure origin policy, heartbeats, read limits, async write queues, subprotocols, and compression per route:
+
+```go
+api.WS(func(c *ws.Conn) {
+    c.ReceiveMessage(func(msg ws.Message) error {
+        return c.SendText(msg.Text())
+    })
+}, "/ws",
+    ws.WithAllowedOrigins("https://app.example.com", "http://localhost:3000"),
+    ws.WithReadLimit(2<<20),            // 2MB max inbound message
+    ws.WithWriteWait(10*time.Second),   // write deadline
+    ws.WithPongWait(60*time.Second),    // read / pong timeout
+    ws.WithPingPeriod(30*time.Second),  // ping interval (<0 disables pings)
+    ws.WithWriteQueue(128),             // bounded async send queue
+    ws.WithSubprotocols("chat.v1"),
+    ws.WithCompression(true),
+)
+```
+
+Origin validation defaults to `ws.CheckSameOrigin` (protects against CSWSH; non-browser clients without an `Origin` header are allowed). To adjust global defaults:
+
+```go
+ws.SetDefaultConfig(
+    ws.WithCheckOrigin(ws.AllowAllOrigins), // only when cross-origin browsers are intended
+    ws.WithWriteQueue(64),
+)
+```
+
+---
+
+## Pre-Upgrade Auth & Conditional Upgrade
+
+### 1. Middleware & Required Parameters (validated before upgrade)
+
+Route middleware and regular/required parameters (`def.StringReq`, etc.) always execute **before** the WebSocket handshake:
+
+```go
+api.WS(func(token def.StringReq, c *ws.Conn) {
+    c.Wait()
+}, "/ws/secure").SetMiddleware(authMiddleware)
+```
+
+### 2. Conditional Upgrade (`*ws.Upgrader`)
+
+Inject `*ws.Upgrader` when the handler itself decides whether to return a normal HTTP error (e.g. 403/404) or proceed with the upgrade:
+
+```go
+api.WS(func(room string, up *ws.Upgrader) any {
+    if !roomExists(room) {
+        return api.NewResp(map[string]string{"error": "room not found"}).SetCode(404)
+    }
+    conn, err := up.Upgrade(nil)
+    if err != nil {
+        return nil
+    }
+    conn.ReceiveMessage(func(msg ws.Message) error {
+        return conn.SendText(msg.Text())
+    })
+    return nil
+}, "/ws/room/<room>")
+```
+
+---
+
+## Conn API
 
 | Method | Description |
 |--------|-------------|
-| `Receive(f func(int, []byte))` | Blocking message receive loop |
-| `Send(o any) error` | Send using default serialization |
-| `WriteJSON(o any)` | Send as JSON message |
-| `Read(p []byte) (int, error)` | Read binary message (io.Reader) |
-| `Write(p []byte) (int, error)` | Write binary message (io.Writer) |
-| `SetSerialize(s def.Serialize)` | Override serializer for Send() |
-| `SetWsLabel(label string)` | Register to connection pool |
+| `ReceiveMessage(f func(ws.Message) error)` | Blocking receive loop with panic recovery and auto-close |
+| `Receive(f func(int, []byte))` | Backwards-compatible blocking receive loop with panic recovery |
+| `Wait()` | Blocking read pump for push-only connections (processes Pong/Close immediately) |
+| `ReadMessage() (ws.Message, error)` / `ReadJSON(v any) error` | Read a single message or JSON payload |
+| `SendText(string) error` | Send UTF-8 text message (with write deadline) |
+| `SendBinary([]byte) error` | Send binary message (with write deadline) |
+| `SendJSON(any) error` / `WriteJSON(any) error` | Marshal JSON outside the lock and send text frame |
+| `Send(any) error` | Encode with `def.Serialize` and send (never panics) |
+| `Read([]byte)` / `Write([]byte)` | `io.ReadWriter` compatibility |
+| `Context() context.Context` / `Done() <-chan struct{}` | Canceled/closed when the connection closes |
+| `Set(k, v)` / `Get(k)` / `GetString(k)` / `Delete(k)` | Concurrency-safe per-connection metadata |
+| `OnClose(func())` / `OnError(func(error))` | Lifecycle hooks (supports multiple listeners) |
+| `ID()` / `Request()` / `RemoteAddr()` / `Subprotocol()` | Connection identity and handshake metadata |
+| `Close()` / `CloseWith(code, reason)` | Idempotent graceful close |
 
-## Receiving Messages
+---
 
-`Receive()` is a blocking loop that calls the callback for each message:
+## Connection Hubs, Rooms & Broadcasting (`ws.Hub`)
+
+Use isolated `ws.Hub` instances for multi-device keys, rooms, eviction policies, and single-encode broadcasting:
 
 ```go
-api.GET(func(w *ws.WSCtx) {
-    go w.Receive(func(messageType int, p []byte) {
-        switch messageType {
-        case websocket.TextMessage:
-            log.Println("text:", string(p))
-        case websocket.BinaryMessage:
-            log.Println("binary:", len(p), "bytes")
-        }
+var chatHub = ws.NewHub(
+    ws.WithHubMaxConns(10000),
+    ws.WithMaxConnsPerKey(1, ws.ReplaceOldest), // kick previous session on new login
+)
+
+api.WS(func(room, userId string, c *ws.Conn) {
+    _ = chatHub.Register(userId, c)
+    _ = chatHub.Join(room, c)
+    // Automatically unregistered from keys and all rooms on close.
+
+    c.ReceiveMessage(func(msg ws.Message) error {
+        chatHub.BroadcastRoom(room, map[string]string{
+            "from": userId,
+            "text": msg.Text(),
+        }, c)
+        return nil
     })
+}, "/ws/chat/<room>")
 
-    // Handler returns, but Receive continues in goroutine
-}, "/ws")
+chatHub.SendTo("user_123", map[string]string{"notice": "new message"})
+chatHub.BroadcastRoom("lobby", "server announcement")
 ```
 
-The loop exits when the connection closes.
+Legacy `c.SetWsLabel("user_123")` and `ws.GetCtx("user_123")` remain supported via `DefaultHub()`.
 
-## Sending Messages
+---
 
-### JSON
+## Typed Event Router (`ws.Router`)
 
-```go
-w.WriteJSON(map[string]string{"status": "ok"})
-```
-
-### Binary (using Serialize)
+Dispatch JSON envelope messages (`{"type": "...", "data": ...}` by default) to typed Go handlers using `ws.On[T]`:
 
 ```go
-w.Send(map[string]string{"data": "value"})
-// Serializes using the configured Serialize (default: JSON)
-```
-
-### Raw Binary
-
-```go
-w.Write([]byte{0x01, 0x02, 0x03})
-```
-
-## Connection Pool
-
-Register WebSocket connections with labels and retrieve them later from anywhere:
-
-```go
-// Register
-api.GET(func(w *ws.WSCtx) {
-    w.SetWsLabel("user_123")
-    go w.Receive(func(mt int, p []byte) {
-        // handle messages
-    })
-}, "/ws")
-
-// Retrieve elsewhere and send
-ctx := ws.GetCtx("user_123")
-if ctx != nil {
-    ctx.Send(map[string]string{"notification": "New message"})
+type ChatReq struct {
+    Text string `json:"text"`
 }
+
+router := ws.NewRouter(
+    ws.WithRouterErrorHandler(func(c *ws.Conn, event string, err error) {
+        _ = c.SendJSON(map[string]string{"event": event, "error": err.Error()})
+    }),
+)
+
+ws.On(router, "chat", func(c *ws.Conn, req ChatReq) error {
+    return c.SendJSON(map[string]string{"echo": req.Text})
+})
+
+ws.On(router, "ping", func(c *ws.Conn, _ struct{}) error {
+    return c.SendText("pong")
+})
+
+api.WS(func(c *ws.Conn) {
+    router.Serve(c)
+}, "/ws/rpc")
 ```
 
-## Connection Lifecycle
+---
 
-- **Pong handler** — automatically extends read deadline by 60s on each pong
-- **Close handler** — removes the connection from the pool on close
-- The `gorilla/websocket.Upgrader` allows all origins (`CheckOrigin` returns true)
-
-## Using with Other Parameters
-
-WebSocket parameters can be combined with other parameters:
+## Global Limits & Graceful Shutdown
 
 ```go
-api.GET(func(token string, w *ws.WSCtx) {
-    // token is validated before WebSocket upgrade
-    if token == "" {
-        return // handler returns, WSCtx not used
-    }
-    go w.Receive(func(mt int, p []byte) {
-        // handle
-    })
-}, "/ws")
-```
+ws.SetMaxConnections(10000) // Rejects excess handshakes with HTTP 503
 
-The framework's `WsCaller` checks for WebSocket upgrade and handles it transparently.
+ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+defer cancel()
+_ = ws.Shutdown(ctx) // Sends CloseGoingAway to all active connections
+```

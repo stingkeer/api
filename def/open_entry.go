@@ -62,8 +62,9 @@ type Entry struct {
 
 type ParamWarp struct {
 	Request
-	PTyp   reflect.Type
-	PValue string
-	Path   string
-	PName  string
+	PTyp       reflect.Type
+	PValue     string
+	Path       string
+	PName      string
+	MethodInfo *MethodInfo
 }

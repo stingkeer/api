@@ -1,6 +1,7 @@
 package rest
 
 import (
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -42,8 +43,6 @@ func TestWS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Plain strings are serialized as text/plain, so the echo comes back
-	// exactly as sent (no JSON quoting).
 	if got := strings.TrimSpace(string(msg)); got != `ping` {
 		t.Errorf("echo: expect %q but %q", `ping`, got)
 	}
@@ -61,7 +60,12 @@ func TestNOPendingWS(t *testing.T) {
 	})
 
 	c := dialWs(t, "/ws-idle")
-	defer c.Close()
+	defer func() {
+		if ctx := ws.GetCtx("id"); ctx != nil {
+			_ = ctx.Close()
+		}
+		_ = c.Close()
+	}()
 
 	select {
 	case <-registered:
@@ -110,10 +114,151 @@ func TestPanic(t *testing.T) {
 	c := dialWs(t, "/ws-panic")
 	defer c.Close()
 
-	// A panic inside the handler must not hang the connection: the client
-	// should observe the connection close (read error) in bounded time.
 	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
 	if _, _, err := c.ReadMessage(); err == nil {
 		t.Error("expect connection closed after handler panic, but read succeeded")
+	}
+}
+
+func TestWSFirstClassRouteAndPathParams(t *testing.T) {
+	r.Test(t, func() def.Option {
+		return api.WS(func(room string, c *ws.Conn) {
+			c.ReceiveMessage(func(msg ws.Message) error {
+				return c.SendText(room + ":" + msg.Text())
+			})
+		}, "/ws/chat/<room>", ws.WithAllowedOrigins("https://trusted.example.com"))
+	})
+
+	// 1. Cross-origin rejected with 403 before handler executes.
+	badHeaders := http.Header{"Origin": []string{"https://evil.example.com"}}
+	_, resp, err := websocket.DefaultDialer.Dial(r.WSURL("/ws/chat/lobby"), badHeaders)
+	if err == nil {
+		t.Fatal("expected cross-origin dial to fail")
+	}
+	if resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for rejected Origin, got %v", resp)
+	}
+
+	// 2. Trusted origin succeeds and binds <room>.
+	goodHeaders := http.Header{"Origin": []string{"https://trusted.example.com"}}
+	c, _, err := websocket.DefaultDialer.Dial(r.WSURL("/ws/chat/lobby"), goodHeaders)
+	if err != nil {
+		t.Fatalf("trusted origin dial failed: %v", err)
+	}
+	defer c.Close()
+
+	if err := c.WriteMessage(ws.TextMessage, []byte("hi")); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, msg, err := c.ReadMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(msg) != "lobby:hi" {
+		t.Fatalf("got %q, want lobby:hi", msg)
+	}
+}
+
+func TestWSNonUpgradeReturns426(t *testing.T) {
+	cli := r.Test(t, func() def.Option {
+		return api.WS(func(c *ws.Conn) {
+			t.Error("handler must not be invoked on plain HTTP request")
+		}, "/ws-only")
+	})
+
+	cli.DoRequestNobody(func(resp *r.Response) {
+		resp.AssertStatus(http.StatusUpgradeRequired)
+		resp.AssertHeader("Upgrade", "websocket")
+	})
+}
+
+func TestWSMiddlewareRejectionNotSwallowed(t *testing.T) {
+	r.Test(t, func() def.Option {
+		return api.WS(func(c *ws.Conn) {
+			t.Error("handler must not run when middleware rejects")
+		}, "/ws-auth").SetMiddleware(func(req *http.Request) any {
+			if req.Header.Get("X-Token") != "secret" {
+				return api.NewResp(map[string]string{"error": "unauthorized"}).SetCode(http.StatusUnauthorized)
+			}
+			return nil
+		})
+	})
+
+	_, resp, err := websocket.DefaultDialer.Dial(r.WSURL("/ws-auth"), nil)
+	if err == nil {
+		t.Fatal("expected unauthorized dial to fail")
+	}
+	if resp == nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 Unauthorized from middleware, got %v", resp)
+	}
+}
+
+func TestWSDeferredParamValidationBeforeUpgrade(t *testing.T) {
+	r.Test(t, func() def.Option {
+		// Intentionally put *ws.Conn BEFORE required parameter to verify deferred binding.
+		return api.WS(func(c *ws.Conn, token def.StringReq) {
+			_ = c.SendText(token.String())
+			_ = c.Close()
+		}, "/ws-req-order")
+	})
+
+	// Missing required token must fail with HTTP 500 BEFORE upgrading to 101.
+	_, resp, err := websocket.DefaultDialer.Dial(r.WSURL("/ws-req-order"), nil)
+	if err == nil {
+		t.Fatal("expected dial without required token to fail")
+	}
+	if resp == nil || resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("expected HTTP 500 before upgrade, got %v", resp)
+	}
+
+	// With required token, upgrade succeeds.
+	c := dialWs(t, "/ws-req-order?token=abc")
+	defer c.Close()
+	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, msg, err := c.ReadMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(msg) != "abc" {
+		t.Fatalf("got %q, want abc", msg)
+	}
+}
+
+func TestWSManualUpgraderConditionalReject(t *testing.T) {
+	r.Test(t, func() def.Option {
+		return api.WS(func(room string, up *ws.Upgrader) any {
+			if room != "open" {
+				return api.NewResp(map[string]string{"error": "room not found"}).SetCode(http.StatusNotFound)
+			}
+			conn, err := up.Upgrade(nil)
+			if err != nil {
+				return nil
+			}
+			_ = conn.SendText("welcome")
+			_ = conn.Close()
+			return nil
+		}, "/ws-manual/<room>")
+	})
+
+	// Rejected before upgrade -> real HTTP 404.
+	_, resp, err := websocket.DefaultDialer.Dial(r.WSURL("/ws-manual/closed"), nil)
+	if err == nil {
+		t.Fatal("expected 404 dial failure")
+	}
+	if resp == nil || resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected HTTP 404, got %v", resp)
+	}
+
+	// Accepted -> upgrades cleanly.
+	c := dialWs(t, "/ws-manual/open")
+	defer c.Close()
+	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, msg, err := c.ReadMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(msg) != "welcome" {
+		t.Fatalf("got %q, want welcome", msg)
 	}
 }
