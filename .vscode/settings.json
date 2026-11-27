@@ -4,7 +4,11 @@
         "-tags=swagger,runtest"
     ],
     "go.testTags": "swagger",
-    "go.delveConfig": {},
+    "go.delveConfig": {
+        "dlvFlags": [
+            "--check-go-version=false"
+        ]
+    },
     "go.testFlags": [
         "-v"
     ],

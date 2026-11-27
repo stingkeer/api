@@ -55,6 +55,13 @@ func (ad *ServerMain) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	ihttp.DoHttp(rw, req)
 }
 
+// Handler returns the default http.Handler serving all registered API routes.
+// This is useful when mounting the API onto a custom http.Server or a hybrid
+// HTTP/gRPC server.
+func Handler() http.Handler {
+	return server
+}
+
 func WithListen(s string) Optional {
 	return func(conf *ServerConfig) {
 		conf.listen = s

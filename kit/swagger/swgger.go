@@ -101,11 +101,11 @@ func GenSwagger(ctx *def.Context) Swagger {
 		Paths:   genPaths(ctx),
 		Info:    docInfo(),
 	}
-	if listen := strings.TrimSpace(ctx.Listen); listen != "" {
-		host := strings.Replace(listen, "0.0.0.0", "localhost", 1)
-		s.Servers = []Server{{URL: "http://" + host, Description: "api server"}}
-		s.Host = host
-	}
+	// if listen := strings.TrimSpace(ctx.Listen); listen != "" {
+	// host := strings.Replace(listen, "0.0.0.0", "localhost", 1)
+	// s.Servers = []Server{{URL: "http://" + host, Description: "api server"}}
+	// s.Host = host
+	// }
 	s.Components = map[string]any{
 		"schemas":         definitionsMap,
 		"securitySchemes": securityDefinitionsMap,

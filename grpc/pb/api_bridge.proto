@@ -1,0 +1,82 @@
+syntax = "proto3";
+
+package apibridge.v1;
+
+option go_package = "go.aew.app/api.v1/grpc/pb;pb";
+
+// StringList holds multiple values for a single query key or HTTP header
+// (for example, repeated query parameters or multiple Set-Cookie headers).
+message StringList {
+  repeated string values = 1;
+}
+
+// ApiRequest represents a single HTTP API invocation transported over gRPC.
+message ApiRequest {
+  // HTTP method, e.g. "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS".
+  // Defaults to "GET" when empty.
+  string method = 1;
+  // Request URL path, e.g. "/user/123". May also include a raw query string
+  // (e.g. "/user/123?detail=1"), which is merged with `query`.
+  string path = 2;
+  // Query parameters (supports multiple values per key).
+  map<string, StringList> query = 3;
+  // HTTP request headers (supports multiple values per key).
+  map<string, StringList> headers = 4;
+  // Raw request body (JSON, text, form data, binary, etc.).
+  bytes body = 5;
+}
+
+// ApiResponse represents the HTTP response returned by an API handler.
+message ApiResponse {
+  // HTTP status code (e.g. 200, 404, 500).
+  int32 status_code = 1;
+  // HTTP response headers (supports multiple values per key).
+  map<string, StringList> headers = 2;
+  // Convenience copy of the response Content-Type header.
+  string content_type = 3;
+  // Raw response body.
+  bytes body = 4;
+}
+
+// StreamRequestMeta is sent as the first message of InvokeStream.
+message StreamRequestMeta {
+  string method = 1;
+  string path = 2;
+  map<string, StringList> query = 3;
+  map<string, StringList> headers = 4;
+}
+
+// StreamRequestChunk is a client frame in InvokeStream.
+// The first message MUST set `meta`; subsequent messages carry request body `data`.
+message StreamRequestChunk {
+  oneof payload {
+    StreamRequestMeta meta = 1;
+    bytes data = 2;
+  }
+}
+
+// StreamResponseMeta is sent as the first message of the InvokeStream response.
+message StreamResponseMeta {
+  int32 status_code = 1;
+  map<string, StringList> headers = 2;
+  string content_type = 3;
+}
+
+// StreamResponseChunk is a server frame in InvokeStream.
+// The first message sets `meta`; subsequent messages carry response body `data`.
+message StreamResponseChunk {
+  oneof payload {
+    StreamResponseMeta meta = 1;
+    bytes data = 2;
+  }
+}
+
+// ApiBridge exposes registered HTTP API routes over gRPC in-process without
+// going through a local TCP loopback.
+service ApiBridge {
+  // Invoke executes a standard request/response HTTP API call.
+  rpc Invoke (ApiRequest) returns (ApiResponse);
+  // InvokeStream executes a streaming HTTP API call (suitable for large
+  // payloads, multipart uploads, and api.NewStream downloads).
+  rpc InvokeStream (stream StreamRequestChunk) returns (stream StreamResponseChunk);
+}

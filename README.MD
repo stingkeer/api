@@ -102,6 +102,7 @@ go build -tags 'http3'     # Enable HTTP/3 (QUIC)
 | Caching | [Caching](docs/en/caching.md) | [缓存系统](docs/zh/caching.md) |
 | Configuration | [Server Configuration](docs/en/server-configuration.md) | [服务启动配置](docs/zh/server-configuration.md) |
 | HTTP/3 | [HTTP/3 (QUIC)](docs/en/http3.md) | [HTTP/3 (QUIC)](docs/zh/http3.md) |
+| gRPC Bridge | — | [gRPC 桥接调用](docs/zh/grpc.md) |
 | Swagger | [Swagger](docs/en/swagger.md) | [Swagger 文档](docs/zh/swagger.md) |
 | Errors | [Error Handling](docs/en/error-handling.md) | [错误处理](docs/zh/error-handling.md) |
 | Compression | [Compression](docs/en/compression.md) | [响应压缩](docs/zh/compression.md) |

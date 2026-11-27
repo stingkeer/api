@@ -69,7 +69,7 @@ func (f HeadType) Add(key, value string) {
 	if err != nil {
 		return
 	}
-	f.req.Header.Add(def.HEAD_CONST, string(bytes))
+	f.req.Header.Set(def.HEAD_CONST, string(bytes))
 }
 
 func (f HeadType) Get(key string) string {

@@ -33,8 +33,19 @@ func (m *MatchImpl) Match(url *url.URL) *def.Entry {
 		return nil
 	}
 	ent := data.(*def.Entry)
-	for i := 0; i < len(e); i++ {
-		ent.Ids.Set(e[i], pv[i])
+	if len(e) > 0 {
+		// Clone Entry per matched request so captured path parameters never
+		// race across concurrent requests hitting the same route.
+		cloned := &def.Entry{
+			Url:        ent.Url,
+			Group:      ent.Group,
+			HttpMethod: ent.HttpMethod,
+			Fn:         ent.Fn,
+		}
+		for i := 0; i < len(e); i++ {
+			cloned.Ids.Set(e[i], pv[i])
+		}
+		ent = cloned
 	}
 	// The captured strings are immutable; only clear the scratch slice
 	// before recycling it back to the pool.
