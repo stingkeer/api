@@ -1,12 +1,14 @@
 package http
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"runtime/debug"
-	"sort"
+	"slices"
 	"sync"
+	"sync/atomic"
 
 	"go.aew.app/api.v1/def"
 	"go.aew.app/api.v1/intercept"
@@ -15,10 +17,15 @@ import (
 
 type Handles []intercept.HttpIntercept
 
+type handleChain struct {
+	zero   Handles
+	normal Handles
+	gt1000 Handles
+}
+
 var (
-	httpHandleZero    Handles
-	httpHandles       Handles
-	httpHandlesGT1000 Handles
+	handleMu   sync.Mutex
+	handlesPtr atomic.Pointer[handleChain]
 
 	pool = sync.Pool{
 		New: func() any {
@@ -27,18 +34,28 @@ var (
 	}
 )
 
+func init() {
+	handlesPtr.Store(&handleChain{})
+}
+
 func (h Handles) Sort() {
-	sort.Slice(h, func(i, j int) bool {
-		return h[i].Order() < h[j].Order()
+	slices.SortStableFunc(h, func(a, b intercept.HttpIntercept) int {
+		return cmp.Compare(a.Order(), b.Order())
 	})
 }
 
 func DoHttp(rw http.ResponseWriter, req *http.Request) {
 	defer func() {
 		if err := recover(); err != nil {
+			method, urlStr := "", ""
+			if req != nil {
+				method = req.Method
+				if req.URL != nil {
+					urlStr = req.URL.String()
+				}
+			}
+			log.Errorf("panic recovered on %s %s: %v\n%s", method, urlStr, err, debug.Stack())
 			WriteError(handleError(err), rw)
-			log.Error(err)
-			debug.PrintStack()
 		}
 	}()
 
@@ -48,21 +65,23 @@ func DoHttp(rw http.ResponseWriter, req *http.Request) {
 		pool.Put(mP)
 	}()
 
-	//execute order == 0 handler
-	for _, handle := range httpHandleZero {
-		if handle != nil {
-			if handle.Http(rw, req, mP) {
-				break
-			}
+	chain := handlesPtr.Load()
+	if chain == nil {
+		return
+	}
+
+	// Execute order == 0 handlers. Returning true stops the entire chain.
+	for _, handle := range chain.zero {
+		if handle.Http(rw, req, mP) {
+			return
 		}
 	}
 
-	//execute system and user handler
-	for _, handle := range httpHandles {
-		if handle != nil {
-			if handle.Http(rw, req, mP) {
-				break
-			}
+	// Execute system and pre-response user handlers (order 1..999).
+	// Returning true stops the entire chain.
+	for _, handle := range chain.normal {
+		if handle.Http(rw, req, mP) {
+			return
 		}
 	}
 
@@ -70,50 +89,77 @@ func DoHttp(rw http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	//Response area
-	//execute order >= 1000 handler
-	for _, handle := range httpHandlesGT1000 {
-		if handle != nil {
-			if handle.Http(rw, req, mP) {
-				break
-			}
+	// Response phase: execute order >= 1000 handlers.
+	for _, handle := range chain.gt1000 {
+		if handle.Http(rw, req, mP) {
+			return
 		}
 	}
 }
 
 func addHttpHandle(f intercept.HttpIntercept) {
-	if f.Order() == 0 {
-		httpHandleZero = append(httpHandleZero, f)
+	if f == nil {
 		return
 	}
-	if f.Order() >= 1000 {
-		httpHandlesGT1000 = append(httpHandlesGT1000, f)
-		httpHandlesGT1000.Sort()
-		return
+	handleMu.Lock()
+	defer handleMu.Unlock()
+
+	cur := handlesPtr.Load()
+	next := &handleChain{}
+	if cur != nil {
+		next.zero = cur.zero
+		next.normal = cur.normal
+		next.gt1000 = cur.gt1000
 	}
-	httpHandles = append(httpHandles, f)
-	httpHandles.Sort()
+
+	order := f.Order()
+	switch {
+	case order == 0:
+		zero := make(Handles, len(next.zero)+1)
+		copy(zero, next.zero)
+		zero[len(next.zero)] = f
+		next.zero = zero
+	case order >= 1000:
+		gt1000 := make(Handles, len(next.gt1000)+1)
+		copy(gt1000, next.gt1000)
+		gt1000[len(next.gt1000)] = f
+		gt1000.Sort()
+		next.gt1000 = gt1000
+	default:
+		normal := make(Handles, len(next.normal)+1)
+		copy(normal, next.normal)
+		normal[len(next.normal)] = f
+		normal.Sort()
+		next.normal = normal
+	}
+
+	handlesPtr.Store(next)
 }
 
-// AddHttpHandle
-// 100-1000 Reserved for the system
+// AddHttpHandle registers a global HTTP interceptor.
+// Orders 100-999 are reserved for the system; user handlers should use 0, 1-99, or >=1000.
 func AddHttpHandle(f intercept.HttpIntercept) {
-	if f.Order() == 0 {
-		addHttpHandle(f)
+	if f == nil {
 		return
 	}
-	if f.Order() > 100 && f.Order() < 1000 {
-		panic(fmt.Errorf("HttpIntercept order %d Must be greater than or equal to 100", f.Order()))
+	order := f.Order()
+	if order >= 100 && order < 1000 {
+		panic(fmt.Errorf("HttpIntercept order %d is reserved for system (100-999); use 0, 1-99, or >=1000", order))
 	}
 	addHttpHandle(f)
 }
 
+var fallbackErrorJSON = []byte(`{"code":500,"error":"internal server error"}`)
+
 func WriteError(err any, rw http.ResponseWriter) {
 	bytes, e := json.Marshal(err)
 	if e != nil {
-		panic(e)
+		log.Errorf("WriteError marshal failed: %v", e)
+		bytes = fallbackErrorJSON
 	}
 	rw.Header().Set(def.Content_Type, def.Content_JSON)
 	rw.WriteHeader(http.StatusInternalServerError)
-	rw.Write(bytes)
+	if _, wErr := rw.Write(bytes); wErr != nil {
+		log.Error(wErr)
+	}
 }
