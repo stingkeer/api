@@ -11,9 +11,38 @@ import (
 )
 
 var (
-	maker = dwarf.NewDwarfMaker()
-	once  sync.Once
+	makerMu   sync.Mutex
+	maker     = dwarf.NewDwarfMaker()
+	exePath   *string
+	makerOnce = new(sync.Once)
 )
+
+// DefaultMaker returns the shared DwarfMaker used by route registration.
+func DefaultMaker() *dwarf.DwarfMaker {
+	makerMu.Lock()
+	defer makerMu.Unlock()
+	return maker
+}
+
+// SetMaker replaces the shared DwarfMaker used by route registration.
+func SetMaker(m *dwarf.DwarfMaker) {
+	if m == nil {
+		return
+	}
+	makerMu.Lock()
+	maker = m
+	makerOnce = new(sync.Once)
+	makerMu.Unlock()
+}
+
+// SetExePath overrides the executable path inspected by the default DwarfMaker
+// before route registration initializes it.
+func SetExePath(path string) {
+	makerMu.Lock()
+	p := path
+	exePath = &p
+	makerMu.Unlock()
+}
 
 func printArgs(args []dwarf.ArgsMeta) string {
 	var s strings.Builder
@@ -27,12 +56,25 @@ func printArgs(args []dwarf.ArgsMeta) string {
 	return s.String()
 }
 
-func makerInit() {
-	if dll := os.Getenv("API_DLL"); dll == "" {
-		maker.Init(nil)
-	} else {
-		maker.Init(&dll)
-	}
+func getInitializedMaker() *dwarf.DwarfMaker {
+	makerMu.Lock()
+	m := maker
+	p := exePath
+	once := makerOnce
+	makerMu.Unlock()
+
+	once.Do(func() {
+		if p != nil && *p != "" {
+			m.Init(p)
+			return
+		}
+		if dll := os.Getenv("API_DLL"); dll == "" {
+			m.Init(nil)
+		} else {
+			m.Init(&dll)
+		}
+	})
+	return m
 }
 func _HttpM(method string, _ *def.Context) def.HttpMethod {
 	return func(f interface{}, url string) def.Option {
@@ -51,14 +93,14 @@ func HttpM(method string, ctx *def.Context) def.HttpMethod {
 		}
 
 		//init dwarf
-		once.Do(makerInit)
+		m := getInitializedMaker()
 		entry := &def.Entry{
 			Url:        url,
 			HttpMethod: method,
 			Fn:         f,
 		}
 		ctx.Match.Add(url, entry)
-		findM, err := maker.LookFun(entry.Fn)
+		findM, err := m.LookFun(entry.Fn)
 		if err != nil {
 			panic(err)
 		}

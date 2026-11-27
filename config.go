@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 
 	"go.aew.app/api.v1/dwarf"
+	"go.aew.app/api.v1/kit/core"
 )
 
 type ServerConfig struct {
@@ -26,8 +27,9 @@ func (c *ServerConfig) LoadPath() *string {
 	return c.loadPath
 }
 
-func (c *ServerConfig) SetDwarfMaker(dwarf *dwarf.DwarfMaker) {
-	c.dwarf = dwarf
+func (c *ServerConfig) SetDwarfMaker(d *dwarf.DwarfMaker) {
+	c.dwarf = d
+	core.SetMaker(d)
 }
 
 func (c *ServerConfig) SetListen(ser string) {
@@ -52,4 +54,5 @@ func (c *ServerConfig) SetDwarfMode(mode dwarf.FilterMode) {
 
 func (c *ServerConfig) SetExePath(path string) {
 	c.loadPath = &path
+	core.SetExePath(path)
 }

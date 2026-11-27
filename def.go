@@ -8,6 +8,7 @@ import (
 	"go.aew.app/api.v1/def"
 	"go.aew.app/api.v1/dwarf"
 	ihttp "go.aew.app/api.v1/http"
+	"go.aew.app/api.v1/kit/core"
 	"go.aew.app/api.v1/log"
 )
 
@@ -16,7 +17,7 @@ type Optional func(conf *ServerConfig)
 var (
 	_           http.Handler = (*ServerMain)(nil)
 	defaultConf              = ServerConfig{
-		dwarf:  dwarf.NewDwarfMaker(),
+		dwarf:  core.DefaultMaker(),
 		listen: "0.0.0.0:8080",
 	}
 )
@@ -48,7 +49,10 @@ func (ad *ServerMain) Maker() *dwarf.DwarfMaker {
 }
 
 func NewServer(pool *def.MethodsPools) *ServerMain {
-	return &ServerMain{pool: pool}
+	return &ServerMain{
+		maker: core.DefaultMaker(),
+		pool:  pool,
+	}
 }
 
 func (ad *ServerMain) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
@@ -77,6 +81,12 @@ func WithTLSConfig(tlsConfig *tls.Config) Optional {
 func WithDwarfMode(mode dwarf.FilterMode) Optional {
 	return func(conf *ServerConfig) {
 		conf.dwarf.SetFilterMode(mode)
+	}
+}
+
+func WithExePath(path string) Optional {
+	return func(conf *ServerConfig) {
+		conf.SetExePath(path)
 	}
 }
 

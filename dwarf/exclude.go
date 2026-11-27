@@ -3,7 +3,13 @@ package dwarf
 import (
 	"debug/gosym"
 	"strings"
+	"sync"
 )
+
+// excludeMu guards the package-level default exclude map for backwards
+// compatibility with package-level helpers. New DwarfMaker instances maintain
+// their own exclude sets merged with this baseline.
+var excludeMu sync.RWMutex
 
 // exclude lists stdlib top-level package names. A DWARF symbol whose package
 // path starts with one of these is skipped when indexing — stdlib functions
@@ -62,6 +68,8 @@ var exclude = map[string]interface{}{
 	"container": nil,
 	"vendor":    nil,
 	"archive":   nil,
+	"iter":      nil,
+	"structs":   nil,
 }
 
 func isRuntimePackage(pkg string) bool {
@@ -78,14 +86,43 @@ func isRuntimePackage(pkg string) bool {
 	if pkg == "" {
 		return false
 	}
+	top := pkg
 	if index := strings.Index(pkg, "/"); index > 0 {
-		if _, b := exclude[pkg[:index]]; b {
-			return true
-		}
-	} else {
-		if _, b := exclude[pkg]; b {
-			return true
-		}
+		top = pkg[:index]
 	}
-	return false
+	excludeMu.RLock()
+	_, b := exclude[top]
+	excludeMu.RUnlock()
+	return b
+}
+
+// packageOfSymbol extracts the Go package import path from a runtime or DWARF
+// function symbol name, handling closures, method expressions, method values
+// (-fm), generic type arguments ([...], [go.shape.int]), and URL-escaped dots
+// in the final path segment (e.g. go.aew.app/api%2ev1.Func -> go.aew.app/api.v1).
+func packageOfSymbol(sym string) string {
+	if sym == "" || strings.HasPrefix(sym, "type..") || strings.HasPrefix(sym, "type:") {
+		return ""
+	}
+	// Strip generic type arguments first so slashes inside [pkg/T] do not
+	// confuse last-slash detection.
+	s := sym
+	if bracket := strings.IndexByte(s, '['); bracket >= 0 {
+		s = s[:bracket]
+	}
+	slash := strings.LastIndexByte(s, '/')
+	searchStart := 0
+	if slash >= 0 {
+		searchStart = slash + 1
+	}
+	dot := strings.IndexByte(s[searchStart:], '.')
+	if dot <= 0 {
+		return ""
+	}
+	pkg := s[:searchStart+dot]
+	if strings.Contains(pkg, "%2e") || strings.Contains(pkg, "%2E") {
+		pkg = strings.ReplaceAll(pkg, "%2e", ".")
+		pkg = strings.ReplaceAll(pkg, "%2E", ".")
+	}
+	return pkg
 }

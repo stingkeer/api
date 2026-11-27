@@ -103,7 +103,7 @@ func TestLoadSourceFromModuleCache(t *testing.T) {
 	if ps == nil {
 		t.Fatal("trimpath path not resolved through module cache")
 	}
-	names, ok := collectParamNames(ps.fset, ps.file, 3)
+	names, ok := collectParamNames(ps.fset, ps.file, 3, false)
 	if !ok || len(names) != 2 || names[0] != "id" || names[1] != "page" {
 		t.Errorf("param names = %v ok=%v, want [id page]", names, ok)
 	}
@@ -123,7 +123,7 @@ func TestLookFunFromSourceDependencyError(t *testing.T) {
 	t.Setenv("GOMODCACHE", t.TempDir()) // cache exists but is empty
 	sourceCache.Delete("nowhere.org/dep@v1.0.0/h.go")
 
-	_, err := lookFunFromSource(0, "nowhere.org/dep.h", nil)
+	_, err := lookFunFromSource(0, "nowhere.org/dep.h", nil, "")
 	// pc=0 has no FuncForPC entry; pc may also be nil-handled — accept both
 	// shapes as long as a descriptive error is returned
 	if err == nil {
